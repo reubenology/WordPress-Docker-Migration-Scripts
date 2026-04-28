@@ -1,0 +1,295 @@
+# WordPress Docker Migration Scripts
+
+> Bash scripts to sync a local WordPress (Raspberry Pi) with a live VPS — push changes to production or pull the latest live site to local for development.
+>
+> Written by **Reuben Noronha** · [reuben.findingcities.in](https://reuben.findingcities.in)
+
+---
+
+## Overview
+
+This repo contains two scripts for managing a WordPress development workflow using Docker containers connected over Tailscale:
+
+| Script | Purpose |
+|--------|---------|
+| `push-to-live.sh` | Push local Pi WordPress → live VPS |
+| `pull-from-live.sh` | Pull live VPS WordPress → local Pi |
+
+### Architecture
+
+```
+Raspberry Pi (Local Dev)          VPS (Production)
+┌─────────────────────┐          ┌─────────────────────┐
+│  wordpress_local    │          │  wordpress_blog      │
+│  db-local           │◄────────►│  db-blog             │
+│  Port: 5555         │ Tailscale│  Port: 3080          │
+└─────────────────────┘          └─────────────────────┘
+         │                                  │
+         └──────── push-to-live.sh ─────────►
+         ◄──────── pull-from-live.sh ────────┘
+```
+
+---
+
+## Prerequisites
+
+### Both machines
+- Docker + Docker Compose
+- Tailscale (for secure connectivity)
+- SSH key-based authentication between Pi and VPS
+
+### WordPress containers
+- WP-CLI installed inside both containers
+- `mysqldump` / `mysql-client` installed inside both containers
+- A `/restore` volume mounted in the WordPress container on the VPS
+
+### Install WP-CLI in containers (run once)
+
+**On VPS:**
+```bash
+ssh root@your-vps-ip "docker exec wordpress_blog bash -c 'curl -O https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar && chmod +x wp-cli.phar && mv wp-cli.phar /usr/local/bin/wp'"
+ssh root@your-vps-ip "docker exec wordpress_blog bash -c 'apt-get update && apt-get install -y default-mysql-client'"
+```
+
+**On Pi:**
+```bash
+docker exec wordpress_local bash -c "curl -O https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar && chmod +x wp-cli.phar && mv wp-cli.phar /usr/local/bin/wp"
+docker exec wordpress_local bash -c "apt-get update && apt-get install -y default-mysql-client"
+```
+
+---
+
+## Setup
+
+### 1. Clone the repo
+
+```bash
+git clone https://github.com/yourusername/wordpress-migration.git
+cd wordpress-migration
+```
+
+### 2. Configure the scripts
+
+Edit the configuration section at the top of both scripts:
+
+```bash
+REMOTE_USER="root"
+REMOTE_HOST="your-vps-tailscale-ip"
+REMOTE_CONTAINER="wordpress_blog"
+LOCAL_CONTAINER="wordpress_local"
+LOCAL_PI_IP="your-pi-tailscale-ip"
+LOCAL_PORT="5555"
+DB_USER='your-db-user'
+DB_PASS='your-db-password'
+DB_NAME='your-db-name'
+LIVE_URL='https://your-live-domain.com/blogs'
+```
+
+### 3. Make scripts executable
+
+```bash
+chmod +x push-to-live.sh pull-from-live.sh
+```
+
+### 4. Ensure SSH key access from Pi to VPS
+
+```bash
+ssh-keygen -t ed25519
+ssh-copy-id root@your-vps-ip
+```
+
+---
+
+## Usage
+
+### Push local changes to live
+
+```bash
+./push-to-live.sh
+```
+
+**What it does:**
+1. Backs up live wp-content on VPS
+2. Backs up live database on VPS
+3. Exports local database from Pi container
+4. Search-replaces local URL with live URL in the database
+5. Uploads database to VPS
+6. Packages wp-content from Pi container
+7. Uploads wp-content to VPS
+8. Imports database on VPS
+9. Extracts wp-content on VPS
+10. Fixes file permissions
+11. Cleans up temp files
+
+### Pull live site to local
+
+```bash
+./pull-from-live.sh
+```
+
+**What it does:**
+1. Exports live database from VPS
+2. Downloads database to Pi
+3. Search-replaces live URL with local URL
+4. Imports database into local container
+5. Downloads wp-content from VPS
+6. Extracts wp-content into local container
+7. Fixes file permissions
+8. Cleans up temp files
+
+---
+
+## Docker Compose Reference
+
+### VPS (docker-compose.yml)
+
+```yaml
+version: '3.8'
+services:
+  wordpress-blog:
+    image: wordpress:latest
+    container_name: wordpress_blog
+    restart: unless-stopped
+    depends_on:
+      - db-blog
+    ports:
+      - "3080:80"
+    environment:
+      WORDPRESS_DB_HOST: db-blog:3306
+      WORDPRESS_DB_NAME: wordpress_blog
+      WORDPRESS_DB_USER: your-db-user
+      WORDPRESS_DB_PASSWORD: "your-db-password"
+      WORDPRESS_CONFIG_EXTRA: "define('WP_HOME','https://your-domain.com/blogs'); define('WP_SITEURL','https://your-domain.com/blogs');"
+    volumes:
+      - wordpress_blog_data:/var/www/html
+      - /root/restore:/restore
+    networks:
+      - wp_blog_network
+
+  db-blog:
+    image: mysql:8.0
+    container_name: wordpress_db_blog
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: wordpress_blog
+      MYSQL_USER: your-db-user
+      MYSQL_PASSWORD: "your-db-password"
+      MYSQL_ROOT_PASSWORD: "your-root-password"
+    volumes:
+      - wordpress_db_blog_data:/var/lib/mysql
+      - /root/restore:/restore
+    networks:
+      - wp_blog_network
+
+volumes:
+  wordpress_blog_data:
+  wordpress_db_blog_data:
+
+networks:
+  wp_blog_network:
+    driver: bridge
+```
+
+### Pi (docker-compose.yml)
+
+```yaml
+version: '3.8'
+services:
+  wordpress-local:
+    image: wordpress:latest
+    container_name: wordpress_local
+    restart: unless-stopped
+    depends_on:
+      - db-local
+    ports:
+      - "5555:80"
+    environment:
+      WORDPRESS_DB_HOST: db-local:3306
+      WORDPRESS_DB_NAME: wordpress_blog
+      WORDPRESS_DB_USER: your-db-user
+      WORDPRESS_DB_PASSWORD: "your-db-password"
+      WORDPRESS_CONFIG_EXTRA: "define('WP_HOME','http://your-pi-ip:5555'); define('WP_SITEURL','http://your-pi-ip:5555');"
+    volumes:
+      - wordpress_local_data:/var/www/html
+    networks:
+      - wp_local_network
+
+  db-local:
+    image: mysql:8.0
+    container_name: wordpress_db_local
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: wordpress_blog
+      MYSQL_USER: your-db-user
+      MYSQL_PASSWORD: "your-db-password"
+      MYSQL_ROOT_PASSWORD: "your-root-password"
+    volumes:
+      - wordpress_db_local_data:/var/lib/mysql
+    networks:
+      - wp_local_network
+
+volumes:
+  wordpress_local_data:
+  wordpress_db_local_data:
+
+networks:
+  wp_local_network:
+    driver: bridge
+```
+
+---
+
+## Backups
+
+All backups are stored locally on the Pi at `~/wordpress-backups/` with timestamps:
+
+```
+~/wordpress-backups/
+├── push-20260428_185459.sql          # DB export before URL replace
+├── wp-content-20260428_185459.tar.gz # wp-content archive
+└── pull-20260428_190000.sql          # DB pulled from live
+```
+
+VPS backups are stored at `/root/restore/`:
+```
+/root/restore/
+├── wp-content-backup-[timestamp].tar.gz  # Live wp-content backup
+└── db-backup-[timestamp].sql             # Live DB backup
+```
+
+---
+
+## Troubleshooting
+
+### `wp: executable file not found`
+WP-CLI not installed. Run the install commands in Prerequisites above.
+
+### `mysqldump: Access denied for PROCESS privilege`
+Add `--no-tablespaces` flag to the mysqldump command (already included in the scripts).
+
+### `TLS/SSL error: self-signed certificate`
+Add `--ssl=0` flag to the mysqldump command (already included in the scripts).
+
+### `/restore: No such file or directory`
+The `/restore` volume is not mounted. Check your docker-compose has the volume mount and recreate the container.
+
+### `scp: dest open: No such file or directory`
+The `/root/restore` directory doesn't exist on the VPS. Run:
+```bash
+ssh root@your-vps-ip "mkdir -p /root/restore"
+```
+
+---
+
+## Author
+
+**Reuben Noronha**  
+Managing Director, Proximite Group  
+[reuben.findingcities.in](https://reuben.findingcities.in)  
+[LinkedIn](https://linkedin.com/in/reubennoronha)
+
+---
+
+## License
+
+MIT — free to use and modify. Attribution appreciated.
